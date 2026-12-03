@@ -663,6 +663,7 @@ pub mod tests {
     use vmm_sys_util::event::{new_event_consumer_and_notifier, EventFlag};
 
     pub struct MockVhostBackend {
+        pub event_error: Option<i32>,
         events: u64,
         event_idx: bool,
         acked_features: u64,
@@ -673,6 +674,7 @@ pub mod tests {
     impl MockVhostBackend {
         pub fn new() -> Self {
             let mut backend = MockVhostBackend {
+                event_error: None,
                 events: 0,
                 event_idx: false,
                 acked_features: 0,
@@ -796,8 +798,10 @@ pub mod tests {
             _thread_id: usize,
         ) -> Result<()> {
             self.events += 1;
-
-            Ok(())
+            match self.event_error {
+                Some(errno) => Err(std::io::Error::from_raw_os_error(errno)),
+                None => Ok(()),
+            }
         }
     }
 

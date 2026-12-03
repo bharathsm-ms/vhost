@@ -26,7 +26,7 @@ mod backend;
 pub use self::backend::{VhostUserBackend, VhostUserBackendMut};
 
 mod event_loop;
-pub use self::event_loop::VringEpollHandler;
+pub use self::event_loop::{VringEpollError, VringEpollHandler};
 
 mod handler;
 pub use self::handler::VhostUserHandlerError;
@@ -144,8 +144,27 @@ where
         backend: T,
         atomic_mem: GuestMemoryAtomic<GuestMemoryMmap<T::Bitmap>>,
     ) -> Result<Self> {
+        Self::new_with_worker_error_handler(name, backend, atomic_mem, |e| {
+            log::error!("Vring worker failed: {e}");
+        })
+    }
+
+    /// Like [`new`](Self::new), but notify the caller when a vring worker's event
+    /// loop returns an error. A clean worker exit does not invoke the callback.
+    ///
+    /// The callback runs on the exiting worker without waiting for traffic on
+    /// the control socket. Multiple workers can call it concurrently. Signal
+    /// a supervisor rather than waiting for or dropping the daemon here:
+    /// teardown joins the worker threads.
+    pub fn new_with_worker_error_handler(
+        name: String,
+        backend: T,
+        atomic_mem: GuestMemoryAtomic<GuestMemoryMmap<T::Bitmap>>,
+        on_error: impl Fn(&VringEpollError) + Clone + Send + 'static,
+    ) -> Result<Self> {
         let handler = Arc::new(Mutex::new(
-            VhostUserHandler::new(backend, atomic_mem).map_err(Error::NewVhostUserHandler)?,
+            VhostUserHandler::new(backend, atomic_mem, on_error)
+                .map_err(Error::NewVhostUserHandler)?,
         ));
 
         Ok(VhostUserDaemon {
@@ -406,6 +425,47 @@ mod tests {
             daemon.wait().unwrap_err();
             daemon.wait().unwrap();
         });
+    }
+
+    #[test]
+    fn test_worker_error_with_idle_frontend() {
+        use std::os::fd::AsRawFd;
+        use std::sync::mpsc;
+        use vmm_sys_util::epoll::EventSet;
+        use vmm_sys_util::event::{new_event_consumer_and_notifier, EventFlag};
+
+        let mem = GuestMemoryAtomic::new(GuestMemoryMmap::<()>::new());
+        let backend = Arc::new(Mutex::new(MockVhostBackend::new()));
+        backend.lock().unwrap().event_error = Some(libc::EIO);
+        let (tx, rx) = mpsc::channel();
+        let mut daemon =
+            VhostUserDaemon::new_with_worker_error_handler("test".into(), backend, mem, move |e| {
+                let VringEpollError::HandleEventBackendHandling(err) = e else {
+                    panic!("unexpected error: {e}");
+                };
+                tx.send(err.raw_os_error()).unwrap();
+            })
+            .unwrap();
+        let tmpdir = tempfile::tempdir().unwrap();
+        let path = tmpdir.path().join("socket");
+        let mut listener = Listener::new(&path, false).unwrap();
+        let _idle_peer = UnixStream::connect(&path).unwrap();
+        daemon.start(&mut listener).unwrap();
+
+        let (event, notifier) = new_event_consumer_and_notifier(EventFlag::NONBLOCK).unwrap();
+        daemon.get_epoll_handlers()[0]
+            .register_listener(event.as_raw_fd(), EventSet::IN, 3)
+            .unwrap();
+        notifier.notify().unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Some(libc::EIO)
+        );
+        daemon.request_shutdown();
+        daemon.wait().unwrap();
+        drop(daemon);
+        // The second worker exited normally: no additional callback.
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     }
 
     #[test]

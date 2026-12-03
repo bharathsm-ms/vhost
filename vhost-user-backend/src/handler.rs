@@ -119,7 +119,11 @@ where
     T::Vring: Clone + Send + Sync + 'static,
     T::Bitmap: Clone + Send + Sync + 'static,
 {
-    pub(crate) fn new(backend: T, atomic_mem: GM<T::Bitmap>) -> VhostUserHandlerResult<Self> {
+    pub(crate) fn new(
+        backend: T,
+        atomic_mem: GM<T::Bitmap>,
+        on_error: impl Fn(&VringEpollError) + Clone + Send + 'static,
+    ) -> VhostUserHandlerResult<Self> {
         let num_queues = backend.num_queues();
         let max_queue_size = backend.max_queue_size();
         let queues_per_thread = backend.queues_per_thread();
@@ -146,9 +150,10 @@ where
                     .map_err(VhostUserHandlerError::CreateEpollHandler)?,
             );
             let handler2 = handler.clone();
+            let on_error = on_error.clone();
             let worker_thread = thread::Builder::new()
                 .name("vring_worker".to_string())
-                .spawn(move || handler2.run())
+                .spawn(move || handler2.run().inspect_err(on_error))
                 .map_err(VhostUserHandlerError::SpawnVringWorker)?;
 
             handlers.push(handler);
@@ -940,7 +945,7 @@ mod tests {
             GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0x100000), 0x10000)]).unwrap(),
         );
         let backend = Arc::new(Mutex::new(MockVhostBackend::new()));
-        let mut handler = VhostUserHandler::new(backend.clone(), mem).unwrap();
+        let mut handler = VhostUserHandler::new(backend.clone(), mem, |_| {}).unwrap();
         let vring = handler.vrings[0].clone();
         vring.set_queue_size(8);
         vring.set_queue_info(0x100000, 0x101000, 0x102000).unwrap();
@@ -961,7 +966,7 @@ mod tests {
             GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0x100000), 0x10000)]).unwrap(),
         );
         let backend = Arc::new(Mutex::new(MockVhostBackend::new()));
-        let mut handler = VhostUserHandler::new(backend.clone(), mem.clone()).unwrap();
+        let mut handler = VhostUserHandler::new(backend.clone(), mem.clone(), |_| {}).unwrap();
         handler
             .set_features(VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits())
             .unwrap();
@@ -1021,7 +1026,8 @@ mod tests {
 
         fn new_handler() -> VhostUserHandler<Arc<Mutex<MockVhostBackend>>> {
             let mem = GuestMemoryAtomic::new(GuestMemoryMmap::<()>::new());
-            VhostUserHandler::new(Arc::new(Mutex::new(MockVhostBackend::new())), mem).unwrap()
+            VhostUserHandler::new(Arc::new(Mutex::new(MockVhostBackend::new())), mem, |_| {})
+                .unwrap()
         }
 
         // Returns the VmFlags of the mapping starting at `base`.
